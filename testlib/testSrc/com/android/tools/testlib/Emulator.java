@@ -21,7 +21,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -38,32 +40,47 @@ public class Emulator implements AutoCloseable {
     private final String serialNumber;
     private final Process process;
     private final String name;
+    private final boolean isEmuNext;
+    private final BootMode bootMode;
 
-    private static void writeMinimalAvdConfig(FileWriter writer, String abi, String arch, Path systemImage) throws IOException {
-        writer.write(String.format("PlayStore.enabled=false%n"));
-        writer.write(String.format("abi.type=%s%n", abi));
-        writer.write(String.format("avd.ini.encoding=UTF-8%n"));
-        writer.write(String.format("hw.accelerometer=yes%n"));
-        writer.write(String.format("hw.audioInput=yes%n"));
-        writer.write(String.format("hw.battery=yes%n"));
-        writer.write(String.format("hw.cpu.arch=%s%n", arch));
-        writer.write(String.format("hw.dPad=no%n"));
-        writer.write(String.format("hw.device.hash2=MD5:524882cfa9f421413193056700a29392%n"));
-        writer.write(String.format("hw.device.manufacturer=Google%n"));
-        writer.write(String.format("hw.device.name=pixel%n"));
-        writer.write(String.format("hw.gps=yes%n"));
-        writer.write(String.format("hw.lcd.density=480%n"));
-        writer.write(String.format("hw.lcd.height=1920%n"));
-        writer.write(String.format("hw.lcd.width=1080%n"));
-        writer.write(String.format("hw.mainKeys=no%n"));
-        writer.write(String.format("hw.sdCard=yes%n"));
-        writer.write(String.format("hw.sensors.orientation=yes%n"));
-        writer.write(String.format("hw.sensors.proximity=yes%n"));
-        writer.write(String.format("hw.trackBall=no%n"));
-        writer.write(String.format("image.sysdir.1=%s%n", systemImage));
+    private static void writeMinimalAvdConfig(
+            FileWriter writer, String abi, String arch, Path systemImage, Map<String, String> avdConfigOverrides)
+            throws IOException {
+        Map<String, String> properties = new LinkedHashMap<>();
+        properties.put("PlayStore.enabled", "false");
+        properties.put("abi.type", abi);
+        properties.put("avd.ini.encoding", "UTF-8");
+        properties.put("hw.accelerometer", "yes");
+        properties.put("hw.audioInput", "yes");
+        properties.put("hw.battery", "yes");
+        properties.put("hw.cpu.arch", arch);
+        properties.put("hw.dPad", "no");
+        properties.put("hw.device.hash2", "MD5:524882cfa9f421413193056700a29392");
+        properties.put("hw.device.manufacturer", "Google");
+        properties.put("hw.device.name", "pixel");
+        properties.put("hw.gps", "yes");
+        properties.put("hw.lcd.density", "480");
+        properties.put("hw.lcd.height", "1920");
+        properties.put("hw.lcd.width", "1080");
+        properties.put("hw.mainKeys", "no");
+        properties.put("hw.sdCard", "yes");
+        properties.put("hw.sensors.orientation", "yes");
+        properties.put("hw.sensors.proximity", "yes");
+        properties.put("hw.trackBall", "no");
+        properties.put("image.sysdir.1", systemImage.toString());
+        properties.putAll(avdConfigOverrides);
+        for (Map.Entry<String, String> entry : properties.entrySet()) {
+            writer.write(String.format("%s=%s%n", entry.getKey(), entry.getValue()));
+        }
     }
 
     public static void createEmulator(TestFileSystem fileSystem, String name, Path systemImage)
+            throws IOException {
+        createEmulator(fileSystem, name, systemImage, Map.of());
+    }
+
+    public static void createEmulator(
+            TestFileSystem fileSystem, String name, Path systemImage, Map<String, String> avdConfigOverrides)
             throws IOException {
         try {
             if (SnapshotSetup.setupFromSnapshot(fileSystem, name, systemImage)) {
@@ -96,7 +113,7 @@ public class Emulator implements AutoCloseable {
         Path configIni = avdHome.resolve(name + ".avd").resolve("config.ini");
         Files.createDirectories(configIni.getParent());
         try (FileWriter writer = new FileWriter(configIni.toFile())) {
-            writeMinimalAvdConfig(writer, abi, arch, systemImage);
+            writeMinimalAvdConfig(writer, abi, arch, systemImage, avdConfigOverrides);
         }
     }
 
@@ -120,11 +137,17 @@ public class Emulator implements AutoCloseable {
             List<String> extraEmulatorFlags,
             BootMode bootMode)
             throws IOException, InterruptedException {
-        String emulatorDir = Environment.isArm64() ? "emulator-arm64" : "emulator";
+        boolean isEmuNext = "1".equals(System.getProperty("emulator.test.emulator.is-emu-next"));
+        String emulatorDir;
+        if (isEmuNext) {
+            emulatorDir = Environment.isArm64() ? "emulators-arm64/latest" : "emulators/latest";
+        } else {
+            emulatorDir = Environment.isArm64() ? "emulator-arm64" : "emulator";
+        }
         return Emulator.start(
             fileSystem,
             sdk.getSourceDir().resolve(emulatorDir).resolve("emulator"),
-            false,
+            isEmuNext,
             sdk.getSourceDir(),
             display,
             name,
@@ -216,6 +239,12 @@ public class Emulator implements AutoCloseable {
         // On older emulators in a remote desktop session, the hardware acceleration won't start
         // properly without this env var.
         pb.environment().put("CHROME_REMOTE_DESKTOP_SESSION", "1");
+        if (isEmuNext) {
+            // Clear vars that make it look like we're running under Bazel; these confuse qemu-next (b/556288959).
+            pb.environment().remove("BUILD_WORKING_DIRECTORY");
+            pb.environment().remove("TEST_BINARY");
+            pb.environment().remove("RUNFILES_DIR");
+        }
         LogFile logFileOut = new LogFile(logsDir.resolve(name + "_stdout.txt"));
         LogFile logFileErr = new LogFile(logsDir.resolve(name + "_stderr.txt"));
         pb.redirectOutput(logFileOut.getPath().toFile());
@@ -249,20 +278,18 @@ public class Emulator implements AutoCloseable {
                 }
             }).start();
 
-        LogFile logFile;
+        LogFile logFile = logFileOut;
         String serialNumber;
         if (isEmuNext) {
-          logFile = logFileErr;
-          serialNumber =
-            logFile.waitForMatchingLine(
-              ".*Expected adb serial number: (emulator-\\d+)", 2, TimeUnit.MINUTES).group(1);
+            serialNumber =
+                logFile.waitForMatchingLine(
+                    ".*Expected adb serial number: (emulator-\\d+)", 2, TimeUnit.MINUTES).group(1);
         } else {
-            logFile = logFileOut;
             serialNumber = "emulator-" +
                 logFile.waitForMatchingLine(
-              ".*control console listening on port (\\d+), ADB on port \\d+", 2, TimeUnit.MINUTES).group(1);
+                    ".*control console listening on port (\\d+), ADB on port \\d+", 2, TimeUnit.MINUTES).group(1);
         }
-        return new Emulator(fileSystem, logFile, logCat, serialNumber, process, name);
+        return new Emulator(fileSystem, logFile, logCat, serialNumber, process, name, isEmuNext, bootMode);
     }
 
     private Emulator(
@@ -271,13 +298,17 @@ public class Emulator implements AutoCloseable {
             LogFile logCat,
             String serialNumber,
             Process process,
-            String name) {
+            String name,
+            boolean isEmuNext,
+            BootMode bootMode) {
         this.fileSystem = fileSystem;
         this.logFile = logFile;
         this.logCat = logCat;
         this.serialNumber = serialNumber;
         this.process = process;
         this.name = name;
+        this.isEmuNext = isEmuNext;
+        this.bootMode = bootMode;
     }
 
     public void waitForBoot() throws IOException, InterruptedException {
@@ -285,6 +316,14 @@ public class Emulator implements AutoCloseable {
             throw new IllegalStateException("Emulator not running yet.");
         }
         TestLogger.log("Emulator#waitForBoot: Waiting for boot completion or snapshot load...");
+
+        if (isEmuNext && bootMode == BootMode.FROM_SNAPSHOT_NO_SNAPSHOT_SAVE) {
+            // qemu-next replays "Boot completed in ... ms" before finishing Vulkan snapshot restore,
+            // so wait for the final "Snapshot 'default_boot' loaded in ... ms" message.
+            logFile.waitForMatchingLine(".*Snapshot 'default_boot' loaded in \\d+ ms.*", 12, TimeUnit.MINUTES);
+            TestLogger.log("Emulator#waitForBoot: Snapshot load confirmed.");
+            return;
+        }
 
         String bootCompleteMessage = ".*Boot completed in \\d+ ms.*";
         String snapshotLoadMessage = ".*Successfully loaded snapshot 'default_boot'.*";
