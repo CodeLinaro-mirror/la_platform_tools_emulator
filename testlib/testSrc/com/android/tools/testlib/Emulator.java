@@ -272,18 +272,17 @@ public class Emulator implements AutoCloseable {
                 }
             }).start();
 
-        LogFile logFile = logFileOut;
         String serialNumber;
         if (isEmuNext) {
             serialNumber =
-                logFile.waitForMatchingLine(
+                logFileOut.waitForMatchingLine(
                     ".*Expected adb serial number: (emulator-\\d+)", 2, TimeUnit.MINUTES).group(1);
         } else {
             serialNumber = "emulator-" +
-                logFile.waitForMatchingLine(
+                logFileOut.waitForMatchingLine(
                     ".*control console listening on port (\\d+), ADB on port \\d+", 2, TimeUnit.MINUTES).group(1);
         }
-        return new Emulator(fileSystem, logFile, logCat, serialNumber, process, name, isEmuNext, bootMode);
+        return new Emulator(fileSystem, logFileOut, logCat, serialNumber, process, name, isEmuNext, bootMode);
     }
 
     private Emulator(
@@ -311,15 +310,25 @@ public class Emulator implements AutoCloseable {
         }
         TestLogger.log("Emulator#waitForBoot: Waiting for boot completion or snapshot load...");
 
+        String bootCompleteMessage = ".*Boot completed in \\d+ ms.*";
         if (isEmuNext && bootMode == BootMode.FROM_SNAPSHOT_NO_SNAPSHOT_SAVE) {
-            // qemu-next replays "Boot completed in ... ms" before finishing Vulkan snapshot restore,
-            // so wait for the final "Snapshot 'default_boot' loaded in ... ms" message.
-            logFile.waitForMatchingLine(".*Snapshot 'default_boot' loaded in \\d+ ms.*", 12, TimeUnit.MINUTES);
+            // qemu-next emits both "Boot completed in ... ms" and "Snapshot 'default_boot' loaded in ... ms"
+            // during snapshot restore; wait for both regardless of their order.
+            String emuNextSnapshotLoadMessage = ".*Snapshot 'default_boot' loaded in \\d+ ms.*";
+            long deadlineNanos = System.nanoTime() + TimeUnit.MINUTES.toNanos(12);
+            Matcher matcher =
+                logFile.waitForMatchingLine(
+                    "(" + bootCompleteMessage + ")|(" + emuNextSnapshotLoadMessage + ")",
+                    12,
+                    TimeUnit.MINUTES);
+            String remainingMessage =
+                matcher.group(1) != null ? emuNextSnapshotLoadMessage : bootCompleteMessage;
+            long remainingMillis = Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+            logFile.waitForMatchingLine(remainingMessage, remainingMillis, TimeUnit.MILLISECONDS);
             TestLogger.log("Emulator#waitForBoot: Snapshot load confirmed.");
             return;
         }
 
-        String bootCompleteMessage = ".*Boot completed in \\d+ ms.*";
         String snapshotLoadMessage = ".*Successfully loaded snapshot 'default_boot'.*";
         String combinedRegex = "(" + bootCompleteMessage + ")|(" + snapshotLoadMessage + ")";
 
@@ -407,7 +416,7 @@ public class Emulator implements AutoCloseable {
         /** Path to the image for this emulator {@link SystemImage}. */
         public final String path;
 
-        private SystemImage(String path) {
+        SystemImage(String path) {
             if (path.contains("x86_64") || path.contains("arm64")) {
                 throw new IllegalArgumentException("System image path must be architecture-agnostic (got: " + path + ")");
             }
