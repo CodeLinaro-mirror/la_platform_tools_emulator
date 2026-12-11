@@ -239,12 +239,6 @@ public class Emulator implements AutoCloseable {
         // On older emulators in a remote desktop session, the hardware acceleration won't start
         // properly without this env var.
         pb.environment().put("CHROME_REMOTE_DESKTOP_SESSION", "1");
-        if (isEmuNext) {
-            // Clear vars that make it look like we're running under Bazel; these confuse qemu-next (b/556288959).
-            pb.environment().remove("BUILD_WORKING_DIRECTORY");
-            pb.environment().remove("TEST_BINARY");
-            pb.environment().remove("RUNFILES_DIR");
-        }
         LogFile logFileOut = new LogFile(logsDir.resolve(name + "_stdout.txt"));
         LogFile logFileErr = new LogFile(logsDir.resolve(name + "_stderr.txt"));
         pb.redirectOutput(logFileOut.getPath().toFile());
