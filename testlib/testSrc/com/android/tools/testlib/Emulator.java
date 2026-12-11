@@ -305,6 +305,10 @@ public class Emulator implements AutoCloseable {
     }
 
     public void waitForBoot() throws IOException, InterruptedException {
+        waitForBoot(12, TimeUnit.MINUTES);
+    }
+
+    public void waitForBoot(long timeout, TimeUnit unit) throws IOException, InterruptedException {
         if (process == null) {
             throw new IllegalStateException("Emulator not running yet.");
         }
@@ -315,12 +319,12 @@ public class Emulator implements AutoCloseable {
             // qemu-next emits both "Boot completed in ... ms" and "Snapshot 'default_boot' loaded in ... ms"
             // during snapshot restore; wait for both regardless of their order.
             String emuNextSnapshotLoadMessage = ".*Snapshot 'default_boot' loaded in \\d+ ms.*";
-            long deadlineNanos = System.nanoTime() + TimeUnit.MINUTES.toNanos(12);
+            long deadlineNanos = System.nanoTime() + unit.toNanos(timeout);
             Matcher matcher =
                 logFile.waitForMatchingLine(
                     "(" + bootCompleteMessage + ")|(" + emuNextSnapshotLoadMessage + ")",
-                    12,
-                    TimeUnit.MINUTES);
+                    timeout,
+                    unit);
             String remainingMessage =
                 matcher.group(1) != null ? emuNextSnapshotLoadMessage : bootCompleteMessage;
             long remainingMillis = Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
@@ -332,7 +336,7 @@ public class Emulator implements AutoCloseable {
         String snapshotLoadMessage = ".*Successfully loaded snapshot 'default_boot'.*";
         String combinedRegex = "(" + bootCompleteMessage + ")|(" + snapshotLoadMessage + ")";
 
-        Matcher matcher = logFile.waitForMatchingLine(combinedRegex, 12, TimeUnit.MINUTES);
+        Matcher matcher = logFile.waitForMatchingLine(combinedRegex, timeout, unit);
 
         if (matcher.group(1) != null) {
             TestLogger.log("Emulator#waitForBoot: Cold boot confirmed.");
