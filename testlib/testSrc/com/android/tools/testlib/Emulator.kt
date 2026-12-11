@@ -13,427 +13,367 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package com.android.tools.testlib;
+package com.android.tools.testlib
 
-import java.io.FileWriter;
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.concurrent.TimeUnit;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.io.FileWriter
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.TimeUnit
+import java.util.regex.Matcher
+import java.util.regex.Pattern
+import kotlin.time.Duration
+import kotlin.time.TimeSource
+import kotlin.time.toDuration
+import kotlin.time.toDurationUnit
 
-public class Emulator implements AutoCloseable {
+class Emulator
+private constructor(
+  private val fileSystem: TestFileSystem,
+  private val logFile: LogFile,
+  val logCat: LogFile,
+  // In accordance with https://cs.android.com/android/platform/superproject/+/master:packages/modules/adb/SERVICES.TXT
+  val serialNumber: String,
+  private val process: Process,
+  val name: String,
+  private val isEmuNext: Boolean,
+  private val bootMode: BootMode?,
+) : AutoCloseable {
+
+  val home: Path
+    get() = fileSystem.home
+
+  @JvmOverloads
+  @Throws(IOException::class, InterruptedException::class)
+  fun waitForBoot(timeout: Long = 12, unit: TimeUnit = TimeUnit.MINUTES) {
+    waitForBoot(timeout.toDuration(unit.toDurationUnit()))
+  }
+
+  @JvmSynthetic
+  @Throws(IOException::class, InterruptedException::class)
+  fun waitForBoot(timeout: Duration) {
+    TestLogger.log("Emulator#waitForBoot: Waiting for boot completion or snapshot load...")
+
+    val bootCompleteMessage = ".*Boot completed in \\d+ ms.*"
+    if (isEmuNext && bootMode == BootMode.FROM_SNAPSHOT_NO_SNAPSHOT_SAVE) {
+      // qemu-next emits both "Boot completed in ... ms" and "Snapshot 'default_boot' loaded in ... ms"
+      // during snapshot restore; wait for both regardless of their order.
+      val emuNextSnapshotLoadMessage = ".*Snapshot 'default_boot' loaded in \\d+ ms.*"
+      val start = TimeSource.Monotonic.markNow()
+      val matcher =
+        logFile.waitForMatchingLine(
+          "($bootCompleteMessage)|($emuNextSnapshotLoadMessage)",
+          timeout.inWholeMilliseconds,
+          TimeUnit.MILLISECONDS,
+        )
+      val remainingMessage = if (matcher.group(1) != null) emuNextSnapshotLoadMessage else bootCompleteMessage
+      val remainingMillis = maxOf(1L, (timeout - start.elapsedNow()).inWholeMilliseconds)
+      logFile.waitForMatchingLine(remainingMessage, remainingMillis, TimeUnit.MILLISECONDS)
+      TestLogger.log("Emulator#waitForBoot: Snapshot load confirmed.")
+      return
+    }
+
+    val snapshotLoadMessage = ".*Successfully loaded snapshot 'default_boot'.*"
+    val combinedRegex = "($bootCompleteMessage)|($snapshotLoadMessage)"
+
+    val matcher = logFile.waitForMatchingLine(combinedRegex, timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
+
+    when {
+      matcher.group(1) != null -> TestLogger.log("Emulator#waitForBoot: Cold boot confirmed.")
+      matcher.group(2) != null -> TestLogger.log("Emulator#waitForBoot: Snapshot load confirmed.")
+      else -> TestLogger.log("Emulator#waitForBoot: Unknown boot completion message.")
+    }
+  }
+
+  @Throws(InterruptedException::class, IOException::class)
+  override fun close() {
+    process.destroy()
+    process.waitFor()
+  }
+
+  /** The mode in which the [Emulator] should be started. */
+  enum class BootMode {
+    /** Cold boot, no snapshot used or saved. */
+    COLD_BOOT_NO_SNAPSHOT_SAVE,
+    /** Boot from an existing snapshot, no snapshot saved. */
+    FROM_SNAPSHOT_NO_SNAPSHOT_SAVE,
+    /** Cold boot, then save the state to a snapshot upon shutdown. */
+    COLD_BOOT_AND_SNAPSHOT_SAVE,
+  }
+
+  /** A particular supported [Emulator] image to use. */
+  enum class SystemImage(basePath: String) {
+    // Google API, userdebug builds
+    API_30("system_image_android-30_default"),
+    API_31("system_image_android-31_default"),
+    API_33("system_image_android-33_default"),
+    API_35("system_image_android-35_default"),
+    API_37("system_image_android-37_default"),
+    // Android Automated Test Device system image
+    API_33_ATD("system_image_android-33_aosp_atd"),
+    // Google Play builds
+    API_33_PlayStore("system_image_android-33PlayStore_default"),
+    API_35_PlayStore("system_image_android-35PlayStore_default");
+
+    /** Path to the image for this emulator [SystemImage]. */
+    @JvmField val path: String
+
+    init {
+      require(!basePath.contains("x86_64") && !basePath.contains("arm64")) {
+        "System image path must be architecture-agnostic (got: $basePath)"
+      }
+      // When running on M1 Mac, we need to use arm64 images
+      val archPath = if (Environment.isArm64()) "${basePath}_arm64" else "${basePath}_x86_64"
+      // When running from IDE, we need to adjust the path of the artifact.
+      // Run "bazel cquery --output=files @system_image_android-31_default_x86_64//:*"
+      // to see the actual path.
+      path = if (Environment.runningFromBazel()) archPath else "_main~_repo_rules~$archPath"
+    }
+  }
+
+  companion object {
     /**
-     * By default, we set the emulator to a system image that most integration tests should be
-     * using. This version corresponds to {@code INTEGRATION_TEST_SYSTEM_IMAGE} in Bazel.
+     * By default, we set the emulator to a system image that most integration tests should be using. This version corresponds to
+     * `INTEGRATION_TEST_SYSTEM_IMAGE` in Bazel.
      */
-    public static final SystemImage DEFAULT_EMULATOR_SYSTEM_IMAGE = SystemImage.API_31;
-    private final TestFileSystem fileSystem;
-    private final LogFile logFile;
-    private final LogFile logCat;
-    private final String serialNumber;
-    private final Process process;
-    private final String name;
-    private final boolean isEmuNext;
-    private final BootMode bootMode;
+    @JvmField val DEFAULT_EMULATOR_SYSTEM_IMAGE: SystemImage = SystemImage.API_31
 
-    private static void writeMinimalAvdConfig(
-            FileWriter writer, String abi, String arch, Path systemImage, Map<String, String> avdConfigOverrides)
-            throws IOException {
-        Map<String, String> properties = new LinkedHashMap<>();
-        properties.put("PlayStore.enabled", "false");
-        properties.put("abi.type", abi);
-        properties.put("avd.ini.encoding", "UTF-8");
-        properties.put("hw.accelerometer", "yes");
-        properties.put("hw.audioInput", "yes");
-        properties.put("hw.battery", "yes");
-        properties.put("hw.cpu.arch", arch);
-        properties.put("hw.dPad", "no");
-        properties.put("hw.device.hash2", "MD5:524882cfa9f421413193056700a29392");
-        properties.put("hw.device.manufacturer", "Google");
-        properties.put("hw.device.name", "pixel");
-        properties.put("hw.gps", "yes");
-        properties.put("hw.lcd.density", "480");
-        properties.put("hw.lcd.height", "1920");
-        properties.put("hw.lcd.width", "1080");
-        properties.put("hw.mainKeys", "no");
-        properties.put("hw.sdCard", "yes");
-        properties.put("hw.sensors.orientation", "yes");
-        properties.put("hw.sensors.proximity", "yes");
-        properties.put("hw.trackBall", "no");
-        properties.put("image.sysdir.1", systemImage.toString());
-        properties.putAll(avdConfigOverrides);
-        for (Map.Entry<String, String> entry : properties.entrySet()) {
-            writer.write(String.format("%s=%s%n", entry.getKey(), entry.getValue()));
+    @Throws(IOException::class)
+    private fun writeMinimalAvdConfig(
+      writer: FileWriter,
+      abi: String,
+      arch: String,
+      systemImage: Path,
+      avdConfigOverrides: Map<String, String>,
+    ) {
+      val properties =
+        linkedMapOf(
+          "PlayStore.enabled" to "false",
+          "abi.type" to abi,
+          "avd.ini.encoding" to "UTF-8",
+          "hw.accelerometer" to "yes",
+          "hw.audioInput" to "yes",
+          "hw.battery" to "yes",
+          "hw.cpu.arch" to arch,
+          "hw.dPad" to "no",
+          "hw.device.hash2" to "MD5:524882cfa9f421413193056700a29392",
+          "hw.device.manufacturer" to "Google",
+          "hw.device.name" to "pixel",
+          "hw.gps" to "yes",
+          "hw.lcd.density" to "480",
+          "hw.lcd.height" to "1920",
+          "hw.lcd.width" to "1080",
+          "hw.mainKeys" to "no",
+          "hw.sdCard" to "yes",
+          "hw.sensors.orientation" to "yes",
+          "hw.sensors.proximity" to "yes",
+          "hw.trackBall" to "no",
+          "image.sysdir.1" to systemImage.toString(),
+        )
+      properties.putAll(avdConfigOverrides)
+      for ((key, value) in properties) {
+        writer.write("$key=$value${System.lineSeparator()}")
+      }
+    }
+
+    @JvmStatic
+    @JvmOverloads
+    @Throws(IOException::class)
+    fun createEmulator(fileSystem: TestFileSystem, name: String, systemImage: Path, avdConfigOverrides: Map<String, String> = emptyMap()) {
+      try {
+        if (SnapshotSetup.setupFromSnapshot(fileSystem, name, systemImage)) {
+          TestLogger.log("Successfully configured AVD from snapshot.")
+          return
         }
+      } catch (e: IOException) {
+        TestLogger.log("Failed to setup from snapshot, continuing: ${e.message}")
+      }
+      val avdHome = getAvdHome(fileSystem)
+      Files.createDirectories(avdHome)
+
+      val sourceProperties = systemImage.resolve("source.properties")
+      val api = getString(sourceProperties, "AndroidVersion.ApiLevel=(.*)")
+      val abi = getString(sourceProperties, "SystemImage.Abi=(.*)").group(1)
+      val arch = emulatorArchitectureFrom(abi)
+
+      val emuIni = avdHome.resolve("$name.ini")
+      Files.deleteIfExists(emuIni)
+      Files.createFile(emuIni)
+      FileWriter(emuIni.toFile()).use { writer ->
+        val ls = System.lineSeparator()
+        writer.write("avd.ini.encoding=UTF-8$ls")
+        writer.write("path=$avdHome/$name.avd$ls")
+        writer.write("path.rel=avd/$name.avd$ls")
+        writer.write("target=android-${api.group(1)}$ls")
+      }
+
+      val configIni = avdHome.resolve("$name.avd").resolve("config.ini")
+      Files.createDirectories(configIni.parent)
+      FileWriter(configIni.toFile()).use { writer ->
+        writeMinimalAvdConfig(writer, abi, arch, systemImage, avdConfigOverrides)
+      }
     }
 
-    public static void createEmulator(TestFileSystem fileSystem, String name, Path systemImage)
-            throws IOException {
-        createEmulator(fileSystem, name, systemImage, Map.of());
+    @JvmStatic
+    @JvmOverloads
+    @Throws(IOException::class, InterruptedException::class)
+    fun start(
+      fileSystem: TestFileSystem,
+      sdk: AndroidSdk,
+      display: Display,
+      name: String,
+      grpcPort: Int,
+      extraEmulatorFlags: List<String>,
+      bootMode: BootMode? = BootMode.COLD_BOOT_NO_SNAPSHOT_SAVE,
+    ): Emulator {
+      val isEmuNext = "1" == System.getProperty("emulator.test.emulator.is-emu-next")
+      val emulatorDir =
+        if (isEmuNext) {
+          if (Environment.isArm64()) "emulators-arm64/latest" else "emulators/latest"
+        } else {
+          if (Environment.isArm64()) "emulator-arm64" else "emulator"
+        }
+      return start(
+        fileSystem,
+        sdk.sourceDir.resolve(emulatorDir).resolve("emulator"),
+        isEmuNext,
+        sdk.sourceDir,
+        display,
+        name,
+        grpcPort,
+        extraEmulatorFlags,
+        bootMode,
+      )
     }
 
-    public static void createEmulator(
-            TestFileSystem fileSystem, String name, Path systemImage, Map<String, String> avdConfigOverrides)
-            throws IOException {
+    @JvmStatic
+    @JvmOverloads
+    @Throws(IOException::class, InterruptedException::class)
+    fun start(
+      fileSystem: TestFileSystem,
+      emulatorBinary: Path,
+      isEmuNext: Boolean,
+      sdkDir: Path,
+      display: Display,
+      name: String,
+      grpcPort: Int,
+      extraEmulatorFlags: List<String>,
+      bootMode: BootMode? = BootMode.COLD_BOOT_NO_SNAPSHOT_SAVE,
+    ): Emulator {
+      val logsDir = Files.createTempDirectory(Environment.getTestOutputDir(), "emulator_logs")
+      val logCat = LogFile(logsDir.resolve("${name}_logcat.txt"))
+
+      val procArgs =
+        mutableListOf(
+          emulatorBinary.toString(),
+          "@$name",
+          // This port value needs to be unique for each emulator
+          "-grpc",
+          grpcPort.toString(),
+          "-delay-adb",
+          "-no-boot-anim",
+          "-verbose",
+          "-show-kernel",
+          "-logcat",
+          "*:V",
+          "-logcat-output",
+          logCat.path.toFile().absolutePath,
+        )
+
+      when (bootMode) {
+        BootMode.COLD_BOOT_NO_SNAPSHOT_SAVE -> procArgs.add("-no-snapshot")
+        BootMode.FROM_SNAPSHOT_NO_SNAPSHOT_SAVE -> procArgs.add("-no-snapshot-save")
+        BootMode.COLD_BOOT_AND_SNAPSHOT_SAVE -> procArgs.add("-no-snapshot-load")
+        null -> {}
+      }
+
+      procArgs.addAll(extraEmulatorFlags)
+      val pb = ProcessBuilder(procArgs)
+      pb.environment()["HOME"] = fileSystem.home.toString()
+      pb.environment()["ANDROID_EMULATOR_HOME"] = fileSystem.androidHome.toString()
+      pb.environment()["ANDROID_AVD_HOME"] = getAvdHome(fileSystem).toString()
+      pb.environment()["ANDROID_SDK_ROOT"] = sdkDir.toAbsolutePath().toString()
+      // Older emulators (go/aog/3448633) check if this directory exists:
+      Files.createDirectories(sdkDir.toAbsolutePath().resolve("platforms"))
+      pb.environment()["ANDROID_PREFS_ROOT"] = fileSystem.home.toString()
+      display.display?.let { pb.environment()["DISPLAY"] = it }
+      // On older emulators in a remote desktop session, the hardware acceleration won't start
+      // properly without this env var.
+      pb.environment()["CHROME_REMOTE_DESKTOP_SESSION"] = "1"
+
+      val logFileOut = LogFile(logsDir.resolve("${name}_stdout.txt"))
+      val logFileErr = LogFile(logsDir.resolve("${name}_stderr.txt"))
+      pb.redirectOutput(logFileOut.path.toFile())
+      pb.redirectError(logFileErr.path.toFile())
+      val process = pb.start()
+
+      // There's no easy/reliable way to determine whether an emulator even CAN start on this
+      // machine, so we check for the process crashing, that way we can report why the test will
+      // fail and potentially cut down on confusion while investigating.
+      Thread {
         try {
-            if (SnapshotSetup.setupFromSnapshot(fileSystem, name, systemImage)) {
-                TestLogger.log("Successfully configured AVD from snapshot.");
-                return;
-            }
-        } catch (IOException e) {
-            TestLogger.log("Failed to setup from snapshot, continuing: " + e.getMessage());
+          Thread.sleep(10000)
+        } catch (_: InterruptedException) {
+          // ignore
         }
-        Path avdHome = getAvdHome(fileSystem);
-        Files.createDirectories(avdHome);
-
-        Path sourceProperties = systemImage.resolve("source.properties");
-        Matcher api = getString(sourceProperties, "AndroidVersion.ApiLevel=(.*)");
-        String abi = getString(sourceProperties, "SystemImage.Abi=(.*)").group(1);
-        String arch = emulatorArchitectureFrom(abi);
-
-        Path emuIni = avdHome.resolve(name + ".ini");
-        if (Files.exists(emuIni)) {
-            Files.delete(emuIni);
+        if (!process.isAlive) {
+          val exitCode = process.exitValue()
+          if (exitCode != 0) {
+            System.err.printf(
+              "Emulator process (PID=%d) exited unexpectedly with" +
+                " code==%d. If you are running on a VM, it's" +
+                " possible that nested virtualization is not" +
+                " supported. To test this, you can try starting" +
+                " the emulator manually. Most likely though, if" +
+                " you're seeing this message, it means that the" +
+                " emulator won't work on your machine.%n",
+              process.pid(),
+              exitCode,
+            )
+          }
         }
-        Files.createFile(emuIni);
-        try (FileWriter writer = new FileWriter(emuIni.toFile())) {
-            writer.write(String.format("avd.ini.encoding=UTF-8%n"));
-            writer.write(String.format("path=%s/%s.avd%n", avdHome, name));
-            writer.write(String.format("path.rel=avd/%s.avd%n", name));
-            writer.write(String.format("target=android-%s%n", api.group(1)));
-        }
+      }
+        .start()
 
-        Path configIni = avdHome.resolve(name + ".avd").resolve("config.ini");
-        Files.createDirectories(configIni.getParent());
-        try (FileWriter writer = new FileWriter(configIni.toFile())) {
-            writeMinimalAvdConfig(writer, abi, arch, systemImage, avdConfigOverrides);
-        }
-    }
-
-    public static Emulator start(
-            TestFileSystem fileSystem,
-            AndroidSdk sdk,
-            Display display,
-            String name,
-            int grpcPort,
-            List<String> extraEmulatorFlags)
-            throws IOException, InterruptedException {
-        return start(fileSystem, sdk, display, name, grpcPort, extraEmulatorFlags, BootMode.COLD_BOOT_NO_SNAPSHOT_SAVE);
-    }
-
-    public static Emulator start(
-            TestFileSystem fileSystem,
-            AndroidSdk sdk,
-            Display display,
-            String name,
-            int grpcPort,
-            List<String> extraEmulatorFlags,
-            BootMode bootMode)
-            throws IOException, InterruptedException {
-        boolean isEmuNext = "1".equals(System.getProperty("emulator.test.emulator.is-emu-next"));
-        String emulatorDir;
+      val serialNumber =
         if (isEmuNext) {
-            emulatorDir = Environment.isArm64() ? "emulators-arm64/latest" : "emulators/latest";
+          logFileOut
+            .waitForMatchingLine(
+              ".*Expected adb serial number: (emulator-\\d+)",
+              2,
+              TimeUnit.MINUTES,
+            )
+            .group(1)
         } else {
-            emulatorDir = Environment.isArm64() ? "emulator-arm64" : "emulator";
+          "emulator-" +
+            logFileOut
+              .waitForMatchingLine(
+                ".*control console listening on port (\\d+), ADB on port \\d+",
+                2,
+                TimeUnit.MINUTES,
+              )
+              .group(1)
         }
-        return Emulator.start(
-            fileSystem,
-            sdk.getSourceDir().resolve(emulatorDir).resolve("emulator"),
-            isEmuNext,
-            sdk.getSourceDir(),
-            display,
-            name,
-            grpcPort,
-            extraEmulatorFlags,
-            bootMode);
+      return Emulator(fileSystem, logFileOut, logCat, serialNumber, process, name, isEmuNext, bootMode)
     }
 
-    public static Emulator start(
-            TestFileSystem fileSystem,
-            Path emulatorBinary,
-            boolean isEmuNext,
-            Path sdkDir,
-            Display display,
-            String name,
-            int grpcPort,
-            List<String> extraEmulatorFlags)
-            throws IOException, InterruptedException {
-        return start(
-            fileSystem,
-            emulatorBinary,
-            isEmuNext,
-            sdkDir,
-            display,
-            name,
-            grpcPort,
-            extraEmulatorFlags,
-            BootMode.COLD_BOOT_NO_SNAPSHOT_SAVE);
+    private fun emulatorArchitectureFrom(abi: String): String =
+      when (abi) {
+        "arm64-v8a" -> "arm64"
+        "x86_64" -> "x86_64"
+        else -> throw IllegalArgumentException("Unknown emulator architecture for the abi $abi")
+      }
+
+    private fun getAvdHome(fileSystem: TestFileSystem): Path = fileSystem.androidHome.resolve("avd")
+
+    @Throws(IOException::class)
+    private fun getString(file: Path, regex: String): Matcher {
+      val fileString = Files.readString(file)
+      val matcher = Pattern.compile(regex).matcher(fileString)
+      if (!matcher.find()) {
+        throw IllegalStateException("Regex '$regex' not found in $file")
+      }
+      return matcher
     }
-
-    public static Emulator start(
-            TestFileSystem fileSystem,
-            Path emulatorBinary,
-            boolean isEmuNext,
-            Path sdkDir,
-            Display display,
-            String name,
-            int grpcPort,
-            List<String> extraEmulatorFlags,
-            BootMode bootMode)
-            throws IOException, InterruptedException {
-        Path logsDir = Files.createTempDirectory(Environment.getTestOutputDir(), "emulator_logs");
-
-        LogFile logCat = new LogFile(logsDir.resolve(name + "_logcat.txt"));
-
-        List<String> procArgs =
-            new ArrayList<>(
-                Arrays.asList(
-                    emulatorBinary.toString(),
-                    "@" + name,
-                    // This port value needs to be unique for each emulator
-                    "-grpc",
-                    Integer.toString(grpcPort),
-                    "-delay-adb",
-                    "-no-boot-anim",
-                    "-verbose",
-                    "-show-kernel",
-                    "-logcat",
-                    "*:V",
-                    "-logcat-output",
-                    logCat.getPath().toFile().getAbsolutePath()));
-
-        if (bootMode != null) {
-            switch (bootMode) {
-                case COLD_BOOT_NO_SNAPSHOT_SAVE:
-                    procArgs.add("-no-snapshot");
-                    break;
-                case FROM_SNAPSHOT_NO_SNAPSHOT_SAVE:
-                    procArgs.add("-no-snapshot-save");
-                    break;
-                case COLD_BOOT_AND_SNAPSHOT_SAVE:
-                    procArgs.add("-no-snapshot-load");
-                    break;
-            }
-        }
-
-        procArgs.addAll(extraEmulatorFlags);
-        ProcessBuilder pb = new ProcessBuilder(procArgs.toArray(new String[0]));
-        pb.environment().put("HOME", fileSystem.getHome().toString());
-        pb.environment().put("ANDROID_EMULATOR_HOME", fileSystem.getAndroidHome().toString());
-        pb.environment().put("ANDROID_AVD_HOME", getAvdHome(fileSystem).toString());
-        pb.environment().put("ANDROID_SDK_ROOT", sdkDir.toAbsolutePath().toString());
-        // Older emulators (go/aog/3448633) check if this directory exists:
-        Files.createDirectories(sdkDir.toAbsolutePath().resolve("platforms"));
-        pb.environment().put("ANDROID_PREFS_ROOT", fileSystem.getHome().toString());
-        if (display.getDisplay() != null) {
-          pb.environment().put("DISPLAY", display.getDisplay());
-        }
-        // On older emulators in a remote desktop session, the hardware acceleration won't start
-        // properly without this env var.
-        pb.environment().put("CHROME_REMOTE_DESKTOP_SESSION", "1");
-        LogFile logFileOut = new LogFile(logsDir.resolve(name + "_stdout.txt"));
-        LogFile logFileErr = new LogFile(logsDir.resolve(name + "_stderr.txt"));
-        pb.redirectOutput(logFileOut.getPath().toFile());
-        pb.redirectError(logFileErr.getPath().toFile());
-        Process process = pb.start();
-
-        // There's no easy/reliable way to determine whether an emulator even CAN start on this
-        // machine, so we check for the process crashing, that way we can report why the test will
-        // fail and potentially cut down on confusion while investigating.
-        new Thread(
-            () -> {
-                try {
-                    Thread.sleep(10000);
-                }
-                catch (InterruptedException e) {
-                    // ignore
-                }
-                if (!process.isAlive()) {
-                    int exitCode = process.exitValue();
-                    if (exitCode != 0) {
-                        System.err.printf(
-                            "Emulator process (PID=%d) exited unexpectedly with"
-                            + " code==%d. If you are running on a VM, it's"
-                            + " possible that nested virtualization is not"
-                            + " supported. To test this, you can try starting"
-                            + " the emulator manually. Most likely though, if"
-                            + " you're seeing this message, it means that the"
-                            + " emulator won't work on your machine.%n",
-                            process.pid(), exitCode);
-                    }
-                }
-            }).start();
-
-        String serialNumber;
-        if (isEmuNext) {
-            serialNumber =
-                logFileOut.waitForMatchingLine(
-                    ".*Expected adb serial number: (emulator-\\d+)", 2, TimeUnit.MINUTES).group(1);
-        } else {
-            serialNumber = "emulator-" +
-                logFileOut.waitForMatchingLine(
-                    ".*control console listening on port (\\d+), ADB on port \\d+", 2, TimeUnit.MINUTES).group(1);
-        }
-        return new Emulator(fileSystem, logFileOut, logCat, serialNumber, process, name, isEmuNext, bootMode);
-    }
-
-    private Emulator(
-            TestFileSystem fileSystem,
-            LogFile logFile,
-            LogFile logCat,
-            String serialNumber,
-            Process process,
-            String name,
-            boolean isEmuNext,
-            BootMode bootMode) {
-        this.fileSystem = fileSystem;
-        this.logFile = logFile;
-        this.logCat = logCat;
-        this.serialNumber = serialNumber;
-        this.process = process;
-        this.name = name;
-        this.isEmuNext = isEmuNext;
-        this.bootMode = bootMode;
-    }
-
-    public void waitForBoot() throws IOException, InterruptedException {
-        waitForBoot(12, TimeUnit.MINUTES);
-    }
-
-    public void waitForBoot(long timeout, TimeUnit unit) throws IOException, InterruptedException {
-        if (process == null) {
-            throw new IllegalStateException("Emulator not running yet.");
-        }
-        TestLogger.log("Emulator#waitForBoot: Waiting for boot completion or snapshot load...");
-
-        String bootCompleteMessage = ".*Boot completed in \\d+ ms.*";
-        if (isEmuNext && bootMode == BootMode.FROM_SNAPSHOT_NO_SNAPSHOT_SAVE) {
-            // qemu-next emits both "Boot completed in ... ms" and "Snapshot 'default_boot' loaded in ... ms"
-            // during snapshot restore; wait for both regardless of their order.
-            String emuNextSnapshotLoadMessage = ".*Snapshot 'default_boot' loaded in \\d+ ms.*";
-            long deadlineNanos = System.nanoTime() + unit.toNanos(timeout);
-            Matcher matcher =
-                logFile.waitForMatchingLine(
-                    "(" + bootCompleteMessage + ")|(" + emuNextSnapshotLoadMessage + ")",
-                    timeout,
-                    unit);
-            String remainingMessage =
-                matcher.group(1) != null ? emuNextSnapshotLoadMessage : bootCompleteMessage;
-            long remainingMillis = Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
-            logFile.waitForMatchingLine(remainingMessage, remainingMillis, TimeUnit.MILLISECONDS);
-            TestLogger.log("Emulator#waitForBoot: Snapshot load confirmed.");
-            return;
-        }
-
-        String snapshotLoadMessage = ".*Successfully loaded snapshot 'default_boot'.*";
-        String combinedRegex = "(" + bootCompleteMessage + ")|(" + snapshotLoadMessage + ")";
-
-        Matcher matcher = logFile.waitForMatchingLine(combinedRegex, timeout, unit);
-
-        if (matcher.group(1) != null) {
-            TestLogger.log("Emulator#waitForBoot: Cold boot confirmed.");
-        } else if (matcher.group(2) != null) {
-            TestLogger.log("Emulator#waitForBoot: Snapshot load confirmed.");
-        } else {
-            TestLogger.log("Emulator#waitForBoot: Unknown boot completion message.");
-        }
-    }
-
-    public Path getHome() {
-        return fileSystem.getHome();
-    }
-
-    public LogFile getLogCat() {
-        return logCat;
-    }
-
-    public String getName() {
-        return name;
-    }
-
-    public String getSerialNumber() {
-        // In accordance with
-        // https://cs.android.com/android/platform/superproject/+/master:packages/modules/adb/SERVICES.TXT
-        return serialNumber;
-    }
-
-    @Override
-    public void close() throws InterruptedException, IOException {
-        if (process != null) {
-            process.destroy();
-            process.waitFor();
-        }
-    }
-
-    /** The mode in which the {@link Emulator} should be started. */
-    public enum BootMode {
-        /** Cold boot, no snapshot used or saved. */
-        COLD_BOOT_NO_SNAPSHOT_SAVE,
-        /** Boot from an existing snapshot, no snapshot saved. */
-        FROM_SNAPSHOT_NO_SNAPSHOT_SAVE,
-        /** Cold boot, then save the state to a snapshot upon shutdown. */
-        COLD_BOOT_AND_SNAPSHOT_SAVE,
-    }
-
-    private static String emulatorArchitectureFrom(String abi) {
-        if ("arm64-v8a".equals(abi)) return "arm64";
-        if ("x86_64".equals(abi)) return "x86_64";
-        throw new IllegalArgumentException("Unknown emulator architecture for the abi " + abi);
-    }
-
-    private static Path getAvdHome(TestFileSystem fileSystem) {
-        return fileSystem.getAndroidHome().resolve("avd");
-    }
-
-    private static Matcher getString(Path file, String regex) throws IOException {
-        String fileString = Files.readString(file);
-        Matcher matcher = Pattern.compile(regex).matcher(fileString);
-        if (!matcher.find()) {
-            throw new IllegalStateException(
-                    String.format("Regex '%s' not found in %s", regex, file));
-        }
-        return matcher;
-    }
-
-    /** A particular supported {@link Emulator} image to use. */
-    public enum SystemImage {
-        // Google API, userdebug builds
-        API_30("system_image_android-30_default"),
-        API_31("system_image_android-31_default"),
-        API_33("system_image_android-33_default"),
-        API_35("system_image_android-35_default"),
-        API_37("system_image_android-37_default"),
-        // Android Automated Test Device system image
-        API_33_ATD("system_image_android-33_aosp_atd"),
-        // Google Play builds
-        API_33_PlayStore("system_image_android-33PlayStore_default"),
-        API_35_PlayStore("system_image_android-35PlayStore_default");
-
-        /** Path to the image for this emulator {@link SystemImage}. */
-        public final String path;
-
-        SystemImage(String path) {
-            if (path.contains("x86_64") || path.contains("arm64")) {
-                throw new IllegalArgumentException("System image path must be architecture-agnostic (got: " + path + ")");
-            }
-            // When running on M1 Mac, we need to use arm64 images
-            if (Environment.isArm64()) {
-                path = path + "_arm64";
-            } else {
-                path = path + "_x86_64";
-            }
-            // When running from IDE, we need to adjust the path of the artifact.
-            // Run "bazel cquery --output=files @system_image_android-31_default_x86_64//:*"
-            // to see the actual path.
-            this.path = Environment.runningFromBazel() ? path : "_main~_repo_rules~" + path;
-        }
-    }
+  }
 }
