@@ -109,6 +109,7 @@ private constructor(
     API_33("system_image_android-33_default"),
     API_35("system_image_android-35_default"),
     API_37("system_image_android-37_default"),
+    API_37_2("system_image_android-37.2_default"),
     // Android Automated Test Device system image
     API_33_ATD("system_image_android-33_aosp_atd"),
     // Google Play builds
