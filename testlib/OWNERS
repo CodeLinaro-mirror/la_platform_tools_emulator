@@ -8,3 +8,4 @@ kmagic@google.com
 bohu@google.com
 whollins@google.com
 namratapal@google.com
+include platform/tools/base:/owners/android_studio_OWNERS
