@@ -104,7 +104,6 @@ private constructor(
   /** A particular supported [Emulator] image to use. */
   enum class SystemImage(basePath: String) {
     // Google API, userdebug builds
-    API_30("system_image_android-30_default"),
     API_31("system_image_android-31_default"),
     API_33("system_image_android-33_default"),
     API_35("system_image_android-35_default"),
